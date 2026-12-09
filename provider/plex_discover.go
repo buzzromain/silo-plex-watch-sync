@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -268,16 +270,16 @@ func (s *Server) discoverItemID(ctx context.Context, a plexAccount, item plexIte
 	if item.Type == "episode" {
 		kind = "episode"
 	}
+	if key := plexDiscoverRatingKey(item.GUID, kind); key != "" {
+		return key, nil
+	}
 	ids, legacy := parseGUIDs(item.GUID, item.GUIDs)
 	if ids.empty() && legacy != nil {
 		ids.TVDB = legacy.ShowTVDB
 	}
 	var matches []string
 	for _, guid := range ids.keys() {
-		q := url.Values{"type": {"1"}, "guid": {guid}, "includeGuids": {"1"}}
-		if kind == "episode" {
-			q.Set("type", "4")
-		}
+		q := discoverMatchesQuery(item, kind, guid, legacy)
 		var c plexContainer
 		if err := s.request(ctx, http.MethodGet, s.metadataBase+"/library/metadata/matches", a.token, q, nil, &c); err != nil {
 			return "", err
@@ -307,6 +309,81 @@ func (s *Server) discoverItemID(ctx context.Context, a plexAccount, item plexIte
 		return m, nil
 	}
 	return "", errors.New("could not resolve the media identity in Discover")
+}
+
+// plexDiscoverRatingKey extracts the Discover ratingKey directly from a modern
+// Plex agent GUID such as "plex://movie/<id>" or "plex://episode/<id>".
+func plexDiscoverRatingKey(guid, kind string) string {
+	raw := strings.TrimSpace(guid)
+	prefix := "plex://" + kind + "/"
+	if len(raw) <= len(prefix) || !strings.EqualFold(raw[:len(prefix)], prefix) {
+		return ""
+	}
+	rest := raw[len(prefix):]
+	if q := strings.IndexAny(rest, "?#"); q >= 0 {
+		rest = rest[:q]
+	}
+	rest = strings.TrimSpace(rest)
+	if rest == "" || strings.Contains(rest, "/") {
+		return ""
+	}
+	return rest
+}
+
+// discoverMatchesQuery builds the metadata.provider.plex.tv match query for
+// items without a native plex:// Discover GUID. Plex requires at least one of
+// title, grandparentGuid, filename or plexHash on /library/metadata/matches
+// (especially for type=4 episodes); candidate filtering still verifies exact
+// external IDs.
+func discoverMatchesQuery(item plexItem, kind, guid string, legacy *legacyEpisode) url.Values {
+	q := url.Values{"type": {"1"}, "guid": {guid}, "includeGuids": {"1"}}
+	if title := strings.TrimSpace(item.Title); title != "" {
+		q.Set("title", title)
+	}
+	if kind == "episode" {
+		q.Set("type", "4")
+		if gpTitle := strings.TrimSpace(item.GrandparentTitle); gpTitle != "" {
+			q.Set("grandparentTitle", gpTitle)
+		}
+		if gpGUID := discoverGrandparentGUID(item, legacy); gpGUID != "" {
+			q.Set("grandparentGuid", gpGUID)
+		}
+		parentIndex := item.ParentIndex
+		index := item.Index
+		if legacy != nil {
+			if parentIndex <= 0 && legacy.Season > 0 {
+				parentIndex = legacy.Season
+			}
+			if index <= 0 && legacy.Episode > 0 {
+				index = legacy.Episode
+			}
+		}
+		if parentIndex > 0 {
+			q.Set("parentIndex", strconv.Itoa(parentIndex))
+		}
+		if index > 0 {
+			q.Set("index", strconv.Itoa(index))
+		}
+		return q
+	}
+	if item.Year > 0 {
+		q.Set("year", strconv.Itoa(item.Year))
+	}
+	return q
+}
+
+func discoverGrandparentGUID(item plexItem, legacy *legacyEpisode) string {
+	if key := plexDiscoverRatingKey(item.GrandparentGUID, "show"); key != "" {
+		return "plex://show/" + key
+	}
+	gpIDs, _ := parseGUIDs(item.GrandparentGUID, item.GrandparentGUIDs)
+	if keys := gpIDs.keys(); len(keys) > 0 {
+		return keys[0]
+	}
+	if legacy != nil && legacy.ShowTVDB != "" {
+		return "tvdb://" + legacy.ShowTVDB
+	}
+	return ""
 }
 
 func (s *Server) historyFor(ctx context.Context, a plexAccount, key string) ([]historyNode, error) {
